@@ -32,3 +32,11 @@ const head = JSON.stringify({ ...mod, capabilities: { ...mod.capabilities, chain
 const body = "[\n" + params.map((p) => "      " + JSON.stringify(p)).join(",\n") + "\n    ]";
 writeFileSync(path, head.replace('"@@"', body) + "\n");
 console.log(`module.json: ${params.length} chain_params, ${readFileSync(path).length} bytes`);
+
+/* The Remote UI's preset list (src/web_ui.html loads it from beside itself): the
+ * browser's names in browser order, so a position picked there is the one
+ * set_param("preset") takes. */
+const names = execFileSync(join(root, "build", "tenebrae_tool"), ["list"], { encoding: "utf8" })
+  .trim().split("\n").map((l) => l.split("\t")[2]);
+writeFileSync(join(root, "src", "presets.json"), "[\n" + names.map((n) => "  " + JSON.stringify(n)).join(",\n") + "\n]\n");
+console.log(`presets.json: ${names.length} presets`);

@@ -64,6 +64,8 @@ cat src/module.json   > "dist/$ID/module.json"
 cat src/ui.js         > "dist/$ID/ui.js"
 cat src/random.js     > "dist/$ID/random.js"
 cat src/help.json     > "dist/$ID/help.json"
+cat src/web_ui.html   > "dist/$ID/web_ui.html"
+cat src/presets.json  > "dist/$ID/presets.json"
 chmod +x "dist/$ID/dsp.so"
 
 (cd dist && tar -czf "$ID-module.tar.gz" "$ID/")

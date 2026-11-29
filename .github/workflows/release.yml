@@ -44,9 +44,9 @@ jobs:
 
       - name: Check generated files are current
         run: |
-          if ! git diff --quiet -- src/module.json; then
-            echo "ERROR: src/module.json is stale. Run scripts/build.sh and commit the result."
-            git diff --stat -- src/module.json
+          if ! git diff --quiet -- src/module.json src/presets.json; then
+            echo "ERROR: src/module.json or src/presets.json is stale. Run scripts/build.sh and commit the result."
+            git diff --stat -- src/module.json src/presets.json
             exit 1
           fi
 

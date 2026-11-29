@@ -12,4 +12,5 @@ python3 tests/dsp_checks.py
 python3 tests/bank_checks.py
 python3 tests/random_checks.py
 node tests/random_page.test.mjs
+node tests/web_ui.test.mjs
 echo "ALL OK"

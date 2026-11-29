@@ -1,0 +1,891 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tenebrae</title>
+<style>
+  :root { --bg: #09080b; --ink: #ece6f2; --dim: #8d8499; --accent: #ff3355; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink); font-family: "Helvetica Neue", Arial, sans-serif; }
+  #wrap { padding: 8px; }
+  #panel { display: block; width: 100%; height: auto; touch-action: none; cursor: default; user-select: none;
+           border-radius: 8px; }
+  #menu { position: fixed; z-index: 10; display: none; background: #0e0c12; color: var(--ink); border: 1px solid #3a3244;
+          border-radius: 6px; font: 13px ui-monospace, Menlo, monospace; max-height: 72vh; overflow: auto;
+          box-shadow: 0 10px 30px rgba(0, 0, 0, .7); padding: 4px 0; }
+  #menu div { padding: 3px 14px; cursor: pointer; white-space: nowrap; }
+  #menu div.head { color: var(--dim); cursor: default; padding-top: 9px; font-size: 11px; letter-spacing: .12em; }
+  #menu div:not(.head):hover { background: #2a1420; }
+  #menu div.cur { color: var(--accent); background: #1c0d14; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="panel"></canvas></div>
+<div id="menu"></div>
+
+<script src="/static/schwung-remote-api.js"></script>
+<script>
+"use strict";
+/* Tenebrae Remote UI. A vector canvas panel (no image assets): the six knob pages of the Move laid out as six
+ * sections, each with its eight controls in the order they sit on the Move's knobs, under a graphic drawn from
+ * the values (oscillator, filter response and envelope, amp envelope, LFO, pump and phaser, echoes and tail).
+ * The preset browser and the Random page's controls are on the panel too.
+ *
+ * Wire format (the plugin's own): continuous controls are 0..1, bipolar ones -1..1, enums are the option index.
+ * Every key travels with the component prefix ("synth:cutoff"). */
+
+// ---- standalone preview: a stand-in for the manager's bridge
+if (!window.schwungRemote) {
+  const vals = {}, subs = [];
+  window.schwungRemote = {
+    component: "synth",
+    setParam(k, v) { vals[k] = String(v); },
+    getParam(k) { return Promise.resolve(vals[k]); },
+    onParamChange(f) { subs.push(f); },
+    getHierarchy() { return Promise.resolve(null); },
+    getChainParams() { return Promise.resolve(null); },
+  };
+}
+const R = window.schwungRemote;
+const P = (R.component || "synth") + ":";
+
+// ---- the parameter model: mirrors TB_PARAMS in src/dsp/tenebrae_params.h (tests/web_ui.test.mjs checks it)
+const F = "f", B = "b", E = "e";
+const SPEC = {
+  model:      { name: "Osc Model", t: E, def: 0, opts: ["Saw", "Pulse", "Sync", "FM", "Bell", "Wave", "Vox", "Zap"] },
+  shape:      { name: "Shape", t: F, def: 0.5 },
+  shape_env:  { name: "Shape Env", t: B, def: 0 },
+  stack:      { name: "Stack", t: F, def: 0 },
+  layer:      { name: "Layer", t: E, def: 1, opts: ["Sub Sine", "Sub Square", "Sub -2 Oct", "Octave Down", "Fifth Up", "Octave Up", "2 Oct Up", "Noise"] },
+  blend:      { name: "Layer Blend", t: F, def: 0 },
+  age:        { name: "Age", t: F, def: 0.2 },
+  voice:      { name: "Voice / Glide", t: E, def: 0, opts: ["Poly", "Mono", "Glide 10ms", "Glide 20ms", "Glide 30ms", "Glide 45ms", "Glide 60ms", "Glide 80ms", "Glide 110ms", "Glide 150ms", "Glide 200ms", "Glide 270ms", "Glide 360ms", "Glide 480ms", "Glide 650ms", "Glide 900ms", "Glide 1.2s", "Glide 1.6s"] },
+  flt_type:   { name: "Filter Type", t: E, def: 0, opts: ["LP24", "LP12", "BP", "HP"] },
+  cutoff:     { name: "Cutoff", t: F, def: 0.62 },
+  reso:       { name: "Resonance", t: F, def: 0.15 },
+  drive:      { name: "Drive", t: F, def: 0.2 },
+  flt_env:    { name: "Filter Env Amt", t: B, def: 0.3 },
+  flt_a:      { name: "Filter Attack", t: F, def: 0 },
+  flt_d:      { name: "Filter Decay", t: F, def: 0.45 },
+  flt_s:      { name: "Filter Sustain", t: F, def: 0.3 },
+  amp_a:      { name: "Amp Attack", t: F, def: 0.02 },
+  amp_d:      { name: "Amp Decay", t: F, def: 0.5 },
+  amp_s:      { name: "Amp Sustain", t: F, def: 0.8 },
+  amp_r:      { name: "Amp Release", t: F, def: 0.35 },
+  spread:     { name: "Spread", t: F, def: 0 },
+  lfo_dest:   { name: "LFO Target", t: E, def: 0, opts: ["Pitch", "Shape", "Filter", "Amp", "Pan", "Filter S&H", "Filter Sync Ramp"] },
+  lfo_rate:   { name: "LFO Rate", t: F, def: 0.55 },
+  lfo_depth:  { name: "LFO Depth", t: F, def: 0 },
+  lfo_delay:  { name: "LFO Delay", t: F, def: 0 },
+  vel:        { name: "Velocity", t: F, def: 0.5 },
+  press:      { name: "Pressure", t: F, def: 0.5 },
+  press_dest: { name: "Pressure Target", t: E, def: 0, opts: ["Vib + Filter", "Vibrato", "Filter", "LFO Depth"] },
+  wheel:      { name: "Mod Wheel", t: F, def: 0.5 },
+  cho_mode:   { name: "Chorus Type", t: E, def: 0, opts: ["I", "II", "I+II", "Ensemble", "Dimension"] },
+  cho_mix:    { name: "Chorus Mix", t: F, def: 0 },
+  phs_rate:   { name: "Phaser Rate", t: F, def: 0.3 },
+  phs_depth:  { name: "Phaser Depth", t: F, def: 0 },
+  pump_rate:  { name: "Pump Rate", t: E, def: 1, opts: ["1/2", "1/4", "1/8", "1/16"] },
+  pump:       { name: "Pump Depth", t: F, def: 0 },
+  vhs:        { name: "VHS", t: F, def: 0 },
+  tone:       { name: "Tone", t: B, def: 0 },
+  dly_time:   { name: "Delay Time", t: E, def: 3, opts: ["1/16", "1/8T", "1/8", "1/8 Dot", "1/4", "1/4 Dot", "1/2"] },
+  dly_fb:     { name: "Delay Feedback", t: F, def: 0.4 },
+  dly_mix:    { name: "Delay Mix", t: F, def: 0 },
+  level:      { name: "Level", t: F, def: 0.7 },
+  rev_size:   { name: "Reverb Size", t: F, def: 0.5 },
+  rev_tone:   { name: "Reverb Color", t: F, def: 0.5 },
+  shimmer:    { name: "Shimmer", t: F, def: 0 },
+  rev_mix:    { name: "Reverb Mix", t: F, def: 0.15 },
+  // the Random page's range knobs (TB_RK in src/dsp/tenebrae_random.h): saved with the set, not part of a sound
+  rnd_osc:    { name: "Random Osc", t: B, def: 0 },
+  rnd_flt:    { name: "Random Filter", t: B, def: 0 },
+  rnd_amp:    { name: "Random Amp", t: B, def: 0 },
+  rnd_mod:    { name: "Random Mod", t: B, def: 0 },
+  rnd_mot:    { name: "Random Motion", t: B, def: 0 },
+  rnd_spc:    { name: "Random Space", t: B, def: 0 },
+  rnd_wild:   { name: "Random Wild", t: F, def: 0 },
+  rnd_fresh:  { name: "Random Fresh", t: B, def: 0 },
+};
+// the six pages, in jog order, each knob where it sits on the Move (TB_PAGES)
+const PAGES = [
+  { title: "OSC",       g: "osc",    keys: [["model", "MODEL"], ["shape", "SHAPE"], ["shape_env", "SHP ENV"], ["stack", "STACK"], ["layer", "LAYER"], ["blend", "BLEND"], ["age", "AGE"], ["voice", "GLIDE"]] },
+  { title: "FILTER",    g: "filter", keys: [["flt_type", "TYPE"], ["cutoff", "CUTOFF"], ["reso", "RESO"], ["drive", "DRIVE"], ["flt_env", "ENV AMT"], ["flt_a", "ATTACK"], ["flt_d", "DECAY"], ["flt_s", "SUSTAIN"]] },
+  { title: "AMP",       g: "amp",    keys: [["amp_a", "ATTACK"], ["amp_d", "DECAY"], ["amp_s", "SUSTAIN"], ["amp_r", "RELEASE"], ["spread", "SPREAD"]] },
+  { title: "MOD",       g: "mod",    keys: [["lfo_dest", "LFO TARGET"], ["lfo_rate", "RATE"], ["lfo_depth", "DEPTH"], ["lfo_delay", "LFO DELAY"], ["vel", "VELOCITY"], ["press", "PRESSURE"], ["press_dest", "PRESS TGT"], ["wheel", "WHEEL"]] },
+  { title: "FX MOTION", g: "motion", keys: [["cho_mode", "CHORUS"], ["cho_mix", "MIX"], ["phs_depth", "PHASER"], ["phs_rate", "RATE"], ["pump", "PUMP"], ["pump_rate", "DIVISION"], ["vhs", "VHS"], ["tone", "TONE"]] },
+  { title: "FX SPACE",  g: "space",  keys: [["dly_mix", "DELAY"], ["dly_time", "TIME"], ["dly_fb", "FEEDBACK"], ["level", "LEVEL"], ["rev_mix", "REVERB"], ["rev_size", "SIZE"], ["rev_tone", "COLOR"], ["shimmer", "SHIMMER"]] },
+];
+const RND_KEYS = [["rnd_osc", "OSC"], ["rnd_flt", "FILT"], ["rnd_amp", "AMP"], ["rnd_mod", "MOD"],
+                  ["rnd_mot", "MOTN"], ["rnd_spc", "SPACE"], ["rnd_wild", "WILD"], ["rnd_fresh", "FRESH"]];
+// Random categories, in the plugin's order (TB_RND_NAMES); a roll is op 10 + index
+const RND_CATS = ["BASS", "LEAD", "PAD", "KEYS", "PLUCK", "BRASS", "VOICE", "STAB", "SEQ", "FX"];
+// the bank's name prefixes, in browser order
+const CATS = [["BS", "BASS"], ["LD", "LEAD"], ["PD", "PAD"], ["KY", "KEYS"], ["PL", "PLUCK"], ["BR", "BRASS"],
+              ["VX", "VOICE"], ["ST", "STAB"], ["SQ", "SEQUENCE"], ["FX", "FX"]];
+
+const values = {};
+for (const [k, s] of Object.entries(SPEC)) values[k] = s.def;
+let presetName = "Init", presetPos = 0;
+
+// ---- value text (the formulas are the engine's own)
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lo = (k) => SPEC[k].t === B ? -1 : 0;
+const hi = (k) => SPEC[k].t === E ? SPEC[k].opts.length - 1 : 1;
+const norm = (k) => (values[k] - lo(k)) / (hi(k) - lo(k));
+const secs = (s) => s < 1 ? Math.round(s * 1000) + " ms" : s.toFixed(s < 10 ? 2 : 1) + " s";
+const hz = (f) => f < 1000 ? (f < 10 ? f.toFixed(2) : f < 100 ? f.toFixed(1) : Math.round(f)) + " Hz" : (f / 1000).toFixed(f < 10000 ? 2 : 1) + " kHz";
+const attackS = (v) => 0.001 * Math.pow(8000, clamp(v, 0, 1));
+const decayS = (v) => 0.012 * Math.pow(2000, clamp(v, 0, 1));
+const cutoffHz = (v) => 20 * Math.pow(2, 10 * v);
+const lfoHz = (v) => 0.05 * Math.pow(500, clamp(v, 0, 1));
+const RAMP_DIVS = ["1/4", "1/8", "1/8T", "1/16", "1/32"];
+const rampDiv = (v) => Math.floor(clamp(v, 0, 1) * 4.999);
+function valueText(k) {
+  const s = SPEC[k], v = values[k];
+  if (s.t === E) return s.opts[Math.round(v)] !== undefined ? s.opts[Math.round(v)] : String(v);
+  switch (k) {
+    case "cutoff": return hz(cutoffHz(v));
+    case "amp_a": case "flt_a": return secs(attackS(v));
+    case "amp_d": case "amp_r": case "flt_d": return secs(decayS(v));
+    case "lfo_rate": return values.lfo_dest === 6 ? RAMP_DIVS[rampDiv(v)] : hz(lfoHz(v));
+    case "lfo_delay": return v <= 0.001 ? "Off" : secs(4 * v * v);
+    case "phs_rate": return hz(0.03 * Math.pow(200, clamp(v, 0, 1)));
+  }
+  const p = Math.round(v * 100);
+  return s.t === B && p > 0 ? "+" + p : String(p);
+}
+
+// ---- geometry
+const W = 1400, M = 20, GAP = 14;
+const HEAD = 88, SW = (W - 2 * M - 2 * GAP) / 3, SH = 352;
+const ROW_Y = [HEAD + 8, HEAD + 8 + SH + GAP];
+const RND_Y = ROW_Y[1] + SH + GAP, RND_H = 168;
+const H = RND_Y + RND_H + M;
+const FONT = "'Helvetica Neue', Helvetica, Arial, sans-serif";
+const MONO = "ui-monospace, Menlo, Consolas, monospace";
+const COL = {
+  panel: "#16131b", panelLo: "#0f0d13", sect: "#1b1721", sectEdge: "#2d2636", ink: "#ece6f2", dim: "#8d8499",
+  faint: "#4b4356", track: "#2a2431", accent: "#ff3355", accentLo: "#7a1428", violet: "#9c72ff", violetLo: "#3b2a66",
+  lcd: "#08070a", gold: "#ffb347",
+};
+
+const C = [];      // every control, with its hit box
+const SECT = [];   // the six sections, with their graphic boxes
+PAGES.forEach((pg, i) => {
+  const x0 = M + (i % 3) * (SW + GAP), y0 = ROW_Y[Math.floor(i / 3)];
+  const gbox = { x: x0 + 14, y: y0 + 40, w: SW - 28, h: 102 };
+  SECT.push({ ...pg, x0, y0, gbox });
+  const cw = (SW - 16) / 4;
+  pg.keys.forEach(([key, label], j) => {
+    const cx = x0 + 8 + cw * (j % 4) + cw / 2, ry = y0 + 152 + 100 * Math.floor(j / 4);
+    const t = SPEC[key].t === E ? "sel" : "knob";
+    const c = { t, key, label, cx, ry, cy: ry + 50 };
+    c.hit = t === "knob" ? { x: cx - 40, y: ry + 6, w: 80, h: 92 } : { x: cx - 48, y: ry + 6, w: 96, h: 92 };
+    if (t === "sel") c.box = { x: cx - 46, y: ry + 28, w: 92, h: 36 };
+    C.push(c);
+  });
+});
+// the Random strip: category buttons, Vary, Keep / Revert, and the eight range faders
+const RB = [];
+{
+  const bx = M + 132, bw = 70, bh = 34, by = RND_Y + 46;
+  RND_CATS.forEach((name, i) => RB.push({ t: "roll", label: name, cat: i, x: bx + i * (bw + 6), y: by, w: bw, h: bh }));
+  const x1 = bx + 10 * (bw + 6) + 8;
+  RB.push({ t: "vary", label: "VARY", x: x1, y: by, w: 92, h: bh });
+  RB.push({ t: "keep", label: "KEEP", x: M + 132, y: by + 52, w: 110, h: bh });
+  RB.push({ t: "revert", label: "REVERT", x: M + 132 + 118, y: by + 52, w: 110, h: bh });
+}
+const FAD = [];
+{
+  const fx0 = M + 132 + 10 * 76 + 8 + 92 + 26, fw = W - M - 14 - fx0, colw = fw / 2;
+  RND_KEYS.forEach(([key, label], i) => {
+    const col = Math.floor(i / 4), row = i % 4;
+    const x = fx0 + col * colw, y = RND_Y + 30 + row * 32;
+    const f = { t: "fader", key, label, x0: x + 50, x1: x + colw - 16, y: y + 12 };
+    f.hit = { x: x, y: y - 2, w: colw - 6, h: 28 };
+    FAD.push(f); C.push(f);
+  });
+}
+// header: the display, step keys and the list
+const DISP = { x: 470, y: 18, w: 640, h: 54 };
+const PREV = { x: DISP.x + DISP.w + 14, y: 22, w: 58, h: 46 }, NEXT = { x: PREV.x + 66, y: 22, w: 58, h: 46 };
+const LIST = { x: NEXT.x + 66, y: 22, w: W - M - NEXT.x - 66, h: 46 };
+
+// ---- drawing primitives
+const ctx = document.getElementById("panel").getContext("2d");
+const canvas = ctx.canvas;
+function text(s, x, y, size, color, align = "center", weight = 700, font = FONT, track = 0) {
+  ctx.font = weight + " " + size + "px " + font;
+  ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = "alphabetic";
+  if ("letterSpacing" in ctx) ctx.letterSpacing = track + "px";
+  ctx.fillText(s, x, y);
+  if ("letterSpacing" in ctx) ctx.letterSpacing = "0px";
+}
+function rrect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function grad(y0, y1, a, b) { const g = ctx.createLinearGradient(0, y0, 0, y1); g.addColorStop(0, a); g.addColorStop(1, b); return g; }
+function glow(color, blur) { ctx.shadowColor = color; ctx.shadowBlur = blur; ctx.shadowOffsetY = 0; }
+function noGlow() { ctx.shadowColor = "transparent"; ctx.shadowBlur = 0; ctx.shadowOffsetY = 0; }
+function rgba(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+}
+const inside = (p, b) => p.x >= b.x && p.x < b.x + b.w && p.y >= b.y && p.y < b.y + b.h;
+
+// a stable pseudo-random sequence, so the drawn S&H and Age jitter do not flicker between frames
+function hash(i) { let x = (i * 2654435761) >>> 0; x ^= x >>> 15; x = Math.imul(x, 2246822519) >>> 0; x ^= x >>> 13; return (x >>> 0) / 4294967296; }
+
+// ---- controls
+const A0 = -135 * Math.PI / 180, A1 = 135 * Math.PI / 180;
+function drawKnob(c) {
+  const { cx, cy } = c, r = 24, k = c.key, n = norm(k), hot = c === hover || (drag && drag.c === c);
+  text(c.label, cx, c.ry + 16, 10.5, hot ? COL.ink : COL.dim, "center", 700, FONT, 1.2);
+  // track and value arc (a bipolar control's arc starts at the top)
+  ctx.lineCap = "round";
+  ctx.strokeStyle = COL.track; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(cx, cy, r + 6, A0 - Math.PI / 2, A1 - Math.PI / 2); ctx.stroke();
+  const from = SPEC[k].t === B ? 0 : A0, to = A0 + (A1 - A0) * n;
+  if (Math.abs(to - from) > 0.01) {
+    glow(rgba(COL.accent, 0.8), 8);
+    ctx.strokeStyle = COL.accent; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(cx, cy, r + 6, Math.min(from, to) - Math.PI / 2, Math.max(from, to) - Math.PI / 2); ctx.stroke();
+    noGlow();
+  }
+  ctx.lineCap = "butt";
+  // body
+  const g = ctx.createRadialGradient(cx - 7, cy - 9, 2, cx, cy, r);
+  g.addColorStop(0, "#3d3546"); g.addColorStop(1, "#110e15");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#05040a"; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.strokeStyle = "rgba(255,255,255,.07)"; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(cx, cy, r - 3, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke();
+  const a = to - Math.PI / 2;
+  ctx.strokeStyle = COL.ink; ctx.lineWidth = 2.5; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(cx + Math.cos(a) * r * 0.3, cy + Math.sin(a) * r * 0.3); ctx.lineTo(cx + Math.cos(a) * (r - 5), cy + Math.sin(a) * (r - 5)); ctx.stroke();
+  ctx.lineCap = "butt";
+  text(valueText(k), cx, c.ry + 96, 12, hot ? COL.accent : COL.ink, "center", 600, MONO);
+}
+function drawSel(c) {
+  const b = c.box, k = c.key, s = SPEC[k], i = Math.round(values[k]), n = s.opts.length, hot = c === hover;
+  text(c.label, c.cx, c.ry + 16, 10.5, hot ? COL.ink : COL.dim, "center", 700, FONT, 1.2);
+  ctx.fillStyle = COL.lcd; rrect(b.x, b.y, b.w, b.h, 5); ctx.fill();
+  ctx.strokeStyle = hot ? COL.accentLo : COL.sectEdge; ctx.lineWidth = 1; rrect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1, 5); ctx.stroke();
+  // the option text, shrunk to fit
+  let t = s.opts[i] !== undefined ? s.opts[i] : "?", size = 13;
+  ctx.font = "700 " + size + "px " + MONO;
+  while (ctx.measureText(t).width > b.w - 30 && size > 9) { size--; ctx.font = "700 " + size + "px " + MONO; }
+  glow(rgba(COL.accent, 0.6), 6);
+  text(t, c.cx, b.y + b.h / 2 + size * 0.36, size, COL.accent, "center", 700, MONO);
+  noGlow();
+  text("‹", b.x + 9, b.y + b.h / 2 + 5, 16, i > 0 ? COL.dim : COL.faint, "center", 400);
+  text("›", b.x + b.w - 9, b.y + b.h / 2 + 5, 16, i < n - 1 ? COL.dim : COL.faint, "center", 400);
+  // where it sits in its list
+  const dw = Math.min(8, (b.w - 8) / n), x0 = c.cx - dw * n / 2;
+  for (let j = 0; j < n; j++) {
+    ctx.fillStyle = j === i ? COL.accent : COL.faint;
+    ctx.fillRect(x0 + j * dw + 1, b.y + b.h + 12, Math.max(2, dw - 2), 3);
+  }
+}
+function drawFader(f) {
+  const k = f.key, bip = SPEC[k].t === B, hot = f === hover || (drag && drag.c === f);
+  text(f.label, f.x0 - 10, f.y + 4, 10.5, hot ? COL.ink : COL.dim, "right", 700, FONT, 1);
+  const w = f.x1 - f.x0, x = f.x0 + norm(k) * w;
+  ctx.fillStyle = COL.track; rrect(f.x0, f.y - 3, w, 6, 3); ctx.fill();
+  const z = bip ? f.x0 + w / 2 : f.x0;
+  glow(rgba(COL.violet, 0.7), 6);
+  ctx.fillStyle = COL.violet; ctx.fillRect(Math.min(z, x), f.y - 3, Math.abs(x - z), 6);
+  noGlow();
+  if (bip) { ctx.fillStyle = COL.dim; ctx.fillRect(z - 0.5, f.y - 8, 1, 16); }
+  ctx.fillStyle = COL.ink; rrect(x - 4, f.y - 9, 8, 18, 2); ctx.fill();
+}
+
+// ---- graphics, one per section, all drawn from the values
+function gframe(b) {
+  ctx.fillStyle = COL.lcd; rrect(b.x, b.y, b.w, b.h, 6); ctx.fill();
+  ctx.save(); rrect(b.x, b.y, b.w, b.h, 6); ctx.clip();
+  // a faint grid and scanlines
+  ctx.strokeStyle = "rgba(255,255,255,.035)"; ctx.lineWidth = 1;
+  for (let x = b.x + b.w / 8; x < b.x + b.w; x += b.w / 8) { ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, b.y); ctx.lineTo(Math.round(x) + 0.5, b.y + b.h); ctx.stroke(); }
+  ctx.beginPath(); ctx.moveTo(b.x, b.y + b.h / 2 + 0.5); ctx.lineTo(b.x + b.w, b.y + b.h / 2 + 0.5); ctx.stroke();
+}
+function gdone(b) {
+  ctx.fillStyle = "rgba(0,0,0,.18)";
+  for (let y = b.y; y < b.y + b.h; y += 3) ctx.fillRect(b.x, y, b.w, 1);
+  ctx.restore();
+}
+function trace(pts, color, width = 2, fill = null, base = 0) {
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  if (fill) {
+    ctx.save();
+    ctx.lineTo(pts[pts.length - 1][0], base); ctx.lineTo(pts[0][0], base); ctx.closePath();
+    ctx.fillStyle = fill; ctx.fill(); ctx.restore();
+    ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  }
+  glow(rgba(color, 0.7), 8);
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineJoin = "round"; ctx.stroke();
+  noGlow();
+}
+function caption(b, s, align = "left", color = COL.dim) {
+  text(s, align === "left" ? b.x + 8 : b.x + b.w - 8, b.y + 15, 10, color, align, 700, MONO, 0.5);
+}
+
+// the oscillator: one cycle of the model at its Shape, with Stack's detuned copies, the Layer and Age's wander
+const frac = (x) => x - Math.floor(x);
+const saw = (p) => 1 - 2 * frac(p);
+const tri = (p) => 1 - 4 * Math.abs(frac(p) - 0.5);
+function oscSample(m, s, p) {
+  switch (m) {
+    case 0: return s < 0.5 ? tri(p) * (1 - 2 * s) + saw(p) * 2 * s : (saw(p) + (frac(p) < 0.5 ? 1 : -1) * (2 * s - 1) * 0.7) / (1 + 0.7 * (2 * s - 1));
+    case 1: return frac(p) < 0.5 - 0.45 * s ? 0.9 : -0.9;
+    case 2: return saw(frac(p) * (1 + s * 5));
+    case 3: return Math.sin(2 * Math.PI * p + s * 4 * Math.sin(2 * Math.PI * p));
+    case 4: return Math.sin(2 * Math.PI * p + s * 5 * Math.sin(2 * Math.PI * 3.53 * p)) * 0.95;
+    case 5: { let y = 0; const w = s * 7; for (let h = 1; h <= 8; h++) y += Math.sin(2 * Math.PI * h * p) * Math.max(0, 1 - Math.abs(h - 1 - w) / 2.2) / h; return clamp(y * 1.4, -1, 1); }
+    case 6: { const q = frac(p); return Math.exp(-q * 5) * Math.cos(2 * Math.PI * q * (2 + s * 7)) * 0.95; }
+    case 7: { const q = frac(p); return Math.sin(2 * Math.PI * (q * (1 + s * 4 * (1 - q)))); }
+  }
+  return 0;
+}
+function layerSample(l, p) {
+  switch (l) {
+    case 0: return Math.sin(Math.PI * p);
+    case 1: return frac(p / 2) < 0.5 ? 0.8 : -0.8;
+    case 2: return Math.sin(Math.PI * p / 2);
+    case 3: return oscSample(values.model, values.shape, p / 2);
+    case 4: return oscSample(values.model, values.shape, p * 1.5);
+    case 5: return oscSample(values.model, values.shape, p * 2);
+    case 6: return oscSample(values.model, values.shape, p * 4);
+    case 7: return (hash(Math.floor(p * 97)) * 2 - 1) * 0.8;
+  }
+  return 0;
+}
+function gOsc(b) {
+  const m = Math.round(values.model), s = values.shape, st = values.stack, l = Math.round(values.layer), bl = values.blend;
+  const age = values.age, mid = b.y + b.h / 2 + 6, amp = b.h * 0.34, N = 220, cycles = 2;
+  const oscA = bl <= 0.5 ? 1 : 2 * (1 - bl), layA = bl <= 0.5 ? 2 * bl : 1;
+  const wander = (i, seed) => (hash(Math.floor(i / 9) + seed) - 0.5) * age * 0.18;
+  // Stack's copies, drawn behind
+  const copies = st < 0.02 ? 0 : st < 0.66 ? 2 : 6;
+  for (let c = 0; c < copies; c++) {
+    const det = (c % 2 ? 1 : -1) * (0.012 + st * 0.06) * (1 + Math.floor(c / 2));
+    const pts = [];
+    for (let i = 0; i <= N; i++) { const p = i / N * cycles; pts.push([b.x + 8 + i / N * (b.w - 16), mid - oscSample(m, s, p * (1 + det) + c * 0.13) * amp * oscA * 0.8]); }
+    ctx.globalAlpha = 0.18 + 0.12 * st; trace(pts, COL.accent, 1.2); ctx.globalAlpha = 1;
+  }
+  if (layA > 0.01) {
+    const pts = [];
+    for (let i = 0; i <= N; i++) { const p = i / N * cycles; pts.push([b.x + 8 + i / N * (b.w - 16), mid - layerSample(l, p) * amp * layA]); }
+    trace(pts, COL.violet, 1.6);
+  }
+  if (oscA > 0.01) {
+    const pts = [];
+    for (let i = 0; i <= N; i++) { const p = i / N * cycles + wander(i, 7); pts.push([b.x + 8 + i / N * (b.w - 16), mid - oscSample(m, s, p) * amp * oscA]); }
+    trace(pts, COL.accent, 2);
+  }
+  caption(b, SPEC.model.opts[m].toUpperCase() + (st > 0.02 ? "  ×" + (1 + copies) : ""));
+  if (layA > 0.01) caption(b, SPEC.layer.opts[l].toUpperCase(), "right", COL.violet);
+}
+
+// a 2-pole response of the filter type at cutoff and resonance, on a 20 Hz - 20 kHz axis
+function filterDb(type, fc, q, f) {
+  const x = f / fc, d = Math.sqrt((1 - x * x) ** 2 + (x / q) ** 2);
+  let h;
+  if (type === 0) { const q2 = 0.55 + (q - 0.7) * 0.6, d2 = Math.sqrt((1 - x * x) ** 2 + (x / q2) ** 2); h = 1 / (d2 * d2) * (q / q2); }
+  else if (type === 1) h = 1 / d;
+  else if (type === 2) h = (x / q) / d * Math.sqrt(q);
+  else h = x * x / d;
+  return 20 * Math.log10(Math.max(h, 1e-6));
+}
+function adsPoints(x0, x1, top, bot, a, d, s, r, sustainW) {
+  // segment widths grow with the time, compressed so short and long envelopes both read
+  const wa = Math.pow(a, 0.45), wd = Math.pow(d, 0.45), wr = r === null ? 0 : Math.pow(r, 0.45);
+  const total = wa + wd + wr + sustainW, k = (x1 - x0) / total;
+  const ys = bot - (bot - top) * s;
+  const pts = [[x0, bot], [x0 + wa * k, top], [x0 + (wa + wd) * k, ys], [x0 + (wa + wd + sustainW) * k, ys]];
+  if (r !== null) pts.push([x1, bot]);
+  return pts;
+}
+function gFilter(b) {
+  const type = Math.round(values.flt_type), fc = cutoffHz(values.cutoff), q = 0.7 + values.reso * 7;
+  const split = b.x + b.w * 0.62, top = b.y + 22, bot = b.y + b.h - 8;
+  const pts = [];
+  for (let i = 0; i <= 160; i++) {
+    const f = 20 * Math.pow(1000, i / 160), db = clamp(filterDb(type, fc, q, f), -42, 18);
+    pts.push([b.x + 8 + i / 160 * (split - b.x - 20), top + 18 - db / 60 * (bot - top) * 0.95]);
+  }
+  trace(pts, COL.accent, 2, grad(top, bot, rgba(COL.accent, 0.35), rgba(COL.accent, 0)), bot);
+  // drive leans the whole curve toward a clipped, hotter red
+  if (values.drive > 0.5) { ctx.fillStyle = rgba(COL.gold, (values.drive - 0.5) * 0.18); ctx.fillRect(b.x, b.y, split - b.x, b.h); }
+  caption(b, SPEC.flt_type.opts[type] + "  " + hz(fc));
+  // the filter envelope: attack, decay, sustain, then the amp's release; a negative amount turns it over
+  ctx.strokeStyle = "rgba(255,255,255,.08)"; ctx.beginPath(); ctx.moveTo(split + 0.5, b.y + 6); ctx.lineTo(split + 0.5, b.y + b.h - 6); ctx.stroke();
+  const amt = values.flt_env, inv = amt < 0;
+  let e = adsPoints(split + 10, b.x + b.w - 10, top, bot, attackS(values.flt_a), decayS(values.flt_d), values.flt_s, decayS(values.amp_r), 0.6);
+  const sc = Math.max(0.12, Math.abs(amt));
+  e = e.map(([x, y]) => [x, inv ? top + (y - bot) * -sc : bot - (bot - y) * sc]);
+  trace(e, COL.violet, 1.8, grad(top, bot, rgba(COL.violet, 0.25), rgba(COL.violet, 0)), inv ? top : bot);
+  caption(b, "ENV " + valueText("flt_env"), "right", COL.violet);
+}
+function gAmp(b) {
+  const top = b.y + 24, bot = b.y + b.h - 10, x1 = b.x + b.w * 0.74;
+  const e = adsPoints(b.x + 10, x1, top, bot, attackS(values.amp_a), decayS(values.amp_d), values.amp_s, decayS(values.amp_r), 0.7);
+  trace(e, COL.accent, 2, grad(top, bot, rgba(COL.accent, 0.35), rgba(COL.accent, 0)), bot);
+  caption(b, "A " + valueText("amp_a") + "  D " + valueText("amp_d") + "  R " + valueText("amp_r"));
+  // Spread: where the notes of a chord land, left to right
+  const cx = b.x + b.w * 0.87, cy = b.y + b.h - 18, R = b.w * 0.1;
+  ctx.strokeStyle = COL.faint; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(cx, cy, R, Math.PI * 1.08, Math.PI * 1.92); ctx.stroke();
+  for (let n = 0; n < 5; n++) {
+    const pos = (n - 2) / 2 * values.spread, a = -Math.PI / 2 + pos * Math.PI * 0.42;
+    glow(rgba(COL.violet, 0.8), 6);
+    ctx.fillStyle = COL.violet; ctx.beginPath(); ctx.arc(cx + Math.cos(a) * R, cy + Math.sin(a) * R, 3.2, 0, Math.PI * 2); ctx.fill();
+    noGlow();
+  }
+  text("L", cx - R - 8, cy + 4, 9, COL.dim, "center", 700, MONO); text("R", cx + R + 8, cy + 4, 9, COL.dim, "center", 700, MONO);
+  caption(b, "SPREAD " + valueText("spread"), "right", COL.violet);
+}
+// the LFO over four seconds from a note's start: held back by LFO Delay, then faded in
+function gMod(b) {
+  const dest = Math.round(values.lfo_dest), depth = values.lfo_depth, win = 4;
+  const mid = b.y + b.h / 2 + 8, amp = (b.h * 0.36) * Math.max(depth, 0.04);
+  const delay = 4 * values.lfo_delay ** 2, fade = 0.35 + 0.5 * delay;
+  const rate = dest === 6 ? 2 / [1, 0.5, 1 / 3, 0.25, 0.125][rampDiv(values.lfo_rate)] : lfoHz(values.lfo_rate);
+  const N = 480, pts = [];
+  for (let i = 0; i <= N; i++) {
+    const t = i / N * win, ph = t * rate;
+    let y = dest === 5 ? hash(Math.floor(ph) + 3) * 2 - 1 : dest === 6 ? 2 * (1 - frac(ph)) - 1 : tri(ph + 0.25);
+    const g = t < delay ? 0 : Math.min(1, (t - delay) / fade);
+    pts.push([b.x + 8 + i / N * (b.w - 16), mid - y * amp * g]);
+  }
+  ctx.globalAlpha = depth > 0.001 ? 1 : 0.35;
+  trace(pts, COL.accent, 1.8);
+  ctx.globalAlpha = 1;
+  if (delay > 0.01) {
+    const x = b.x + 8 + Math.min(1, delay / win) * (b.w - 16);
+    ctx.strokeStyle = rgba(COL.violet, 0.6); ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(x + 0.5, b.y + 22); ctx.lineTo(x + 0.5, b.y + b.h - 6); ctx.stroke(); ctx.setLineDash([]);
+  }
+  caption(b, depth > 0.001 ? "LFO → " + SPEC.lfo_dest.opts[dest].toUpperCase() + "  " + valueText("lfo_rate") : "LFO OFF");
+  caption(b, "4 S", "right");
+}
+// a bar of the pump's ducking at its division, and the phaser's sweep over it
+function gMotion(b) {
+  const top = b.y + 24, bot = b.y + b.h - 8, beats = [2, 1, 0.5, 0.25][Math.round(values.pump_rate)];
+  const N = 400, pts = [], d = values.pump;
+  for (let i = 0; i <= N; i++) {
+    const beat = i / N * 4, ph = frac(beat / beats);
+    const duck = d * Math.exp(-ph * 6);
+    pts.push([b.x + 8 + i / N * (b.w - 16), top + (bot - top) * duck * 0.9]);
+  }
+  ctx.globalAlpha = d > 0.001 ? 1 : 0.35;
+  trace(pts, COL.accent, 2, grad(top, bot, rgba(COL.accent, 0), rgba(COL.accent, 0.25)), bot);
+  ctx.globalAlpha = 1;
+  if (values.phs_depth > 0.001) {
+    const r = 0.03 * Math.pow(200, values.phs_rate), q = [];   // Hz, drawn over two seconds at 120 BPM
+    for (let i = 0; i <= N; i++) { const t = i / N * 2; q.push([b.x + 8 + i / N * (b.w - 16), (top + bot) / 2 - Math.sin(2 * Math.PI * r * t) * (bot - top) * 0.4 * values.phs_depth]); }
+    trace(q, COL.violet, 1.5);
+  }
+  // VHS: the picture wears
+  if (values.vhs > 0.01) {
+    for (let i = 0; i < 26; i++) {
+      if (hash(i + 40) > values.vhs) continue;
+      ctx.fillStyle = "rgba(255,255,255," + (0.04 + 0.08 * hash(i + 90)) + ")";
+      ctx.fillRect(b.x, b.y + hash(i + 7) * b.h, b.w, 1 + hash(i + 3) * 2);
+    }
+  }
+  caption(b, d > 0.001 ? "PUMP " + SPEC.pump_rate.opts[Math.round(values.pump_rate)] : "PUMP OFF");
+  caption(b, values.phs_depth > 0.001 ? "PHASER " + valueText("phs_rate") : (values.cho_mix > 0.001 ? "CHORUS " + SPEC.cho_mode.opts[Math.round(values.cho_mode)].toUpperCase() : ""), "right", COL.violet);
+}
+// the echoes at their division (drawn at 120 BPM over four seconds) and the reverb's tail under them
+function gSpace(b) {
+  const top = b.y + 24, bot = b.y + b.h - 8, win = 4, X = (t) => b.x + 8 + t / win * (b.w - 26);
+  // reverb tail
+  const len = 0.6 + values.rev_size * 7, rm = values.rev_mix, pts = [];
+  for (let i = 0; i <= 200; i++) { const t = i / 200 * win; pts.push([X(t), bot - (bot - top) * rm * 0.8 * Math.exp(-t / len * 3) * Math.min(1, t / 0.08)]); }
+  const toneMix = values.rev_tone;
+  const tail = "rgb(" + Math.round(90 + 90 * toneMix) + "," + Math.round(60 + 70 * toneMix) + "," + Math.round(180 + 60 * toneMix) + ")";
+  ctx.globalAlpha = rm > 0.001 ? 1 : 0.3;
+  trace(pts, COL.violet, 1.4, grad(top, bot, rgba("#9c72ff", 0.35 + 0.2 * toneMix), rgba("#9c72ff", 0.02)), bot);
+  ctx.globalAlpha = 1;
+  if (values.shimmer > 0.01) {
+    for (let i = 0; i < 40; i++) {
+      if (hash(i + 11) > values.shimmer) continue;
+      const t = hash(i + 200) * win * 0.8, y = bot - (bot - top) * (0.3 + 0.7 * hash(i + 300)) * rm * Math.exp(-t / len * 2);
+      ctx.fillStyle = tail; ctx.fillRect(X(t), y, 2, 2);
+    }
+  }
+  // delay taps
+  const beat = 0.5, dt = [0.25, 1 / 3, 0.5, 0.75, 1, 1.5, 2][Math.round(values.dly_time)] * beat;
+  ctx.fillStyle = COL.ink; ctx.fillRect(X(0) - 1.5, top, 3, bot - top);   // the note itself
+  if (values.dly_mix > 0.001) {
+    glow(rgba(COL.accent, 0.8), 6);
+    for (let n = 1, a = values.dly_mix; n * dt < win && a > 0.02; n++, a *= values.dly_fb) {
+      ctx.fillStyle = COL.accent; ctx.fillRect(X(n * dt) - 1.5, bot - (bot - top) * Math.min(1, a), 3, (bot - top) * Math.min(1, a));
+    }
+    noGlow();
+  }
+  // Level
+  const lx = b.x + b.w - 12;
+  ctx.fillStyle = COL.track; ctx.fillRect(lx, top, 5, bot - top);
+  ctx.fillStyle = COL.ink; ctx.fillRect(lx, bot - (bot - top) * values.level, 5, (bot - top) * values.level);
+  caption(b, values.dly_mix > 0.001 ? "DELAY " + SPEC.dly_time.opts[Math.round(values.dly_time)].toUpperCase() : "DELAY OFF");
+  caption(b, rm > 0.001 ? "REVERB " + valueText("rev_mix") + (values.shimmer > 0.01 ? " + SHIMMER" : "") : "REVERB OFF", "right", COL.violet);
+}
+const GRAPHICS = { osc: gOsc, filter: gFilter, amp: gAmp, mod: gMod, motion: gMotion, space: gSpace };
+
+// ---- the header
+function presetParts() {
+  const n = presetName || "";
+  if (/^Rand /.test(n)) return { tag: "RANDOM", name: n.replace(/^Rand /, "") };
+  const m = /^([A-Z]{2}) (.*)$/.exec(n), cat = m && CATS.find((c) => c[0] === m[1]);
+  return cat ? { tag: cat[1], name: m[2] } : { tag: n === "Edited" ? "EDITED" : "", name: n };
+}
+function key(b, s, pressed, colour = COL.ink) {
+  ctx.fillStyle = pressed ? "#120f17" : grad(b.y, b.y + b.h, "#2a2431", "#19151f"); rrect(b.x, b.y, b.w, b.h, 6); ctx.fill();
+  ctx.strokeStyle = COL.sectEdge; ctx.lineWidth = 1; rrect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1, 6); ctx.stroke();
+  text(s, b.x + b.w / 2, b.y + b.h / 2 + 5, 13, colour, "center", 700, FONT, 1);
+}
+function drawHeader() {
+  ctx.save();
+  glow(rgba(COL.accent, 0.9), 16);
+  text("TENEBRAE", M + 4, 56, 40, COL.accent, "left", 300, FONT, 9);
+  noGlow();
+  ctx.restore();
+  text("8-VOICE MACRO SYNTH", M + 6, 76, 10, COL.dim, "left", 700, FONT, 3);
+  // display
+  ctx.fillStyle = COL.lcd; rrect(DISP.x, DISP.y, DISP.w, DISP.h, 6); ctx.fill();
+  ctx.strokeStyle = COL.sectEdge; ctx.lineWidth = 1; rrect(DISP.x + 0.5, DISP.y + 0.5, DISP.w - 1, DISP.h - 1, 6); ctx.stroke();
+  const showing = performance.now() < readoutUntil;
+  if (showing) {
+    glow(rgba(COL.accent, 0.6), 8);
+    text(readout.name.toUpperCase(), DISP.x + 18, DISP.y + 35, 15, COL.dim, "left", 700, MONO, 1);
+    text(readout.value, DISP.x + DISP.w - 18, DISP.y + 37, 22, COL.accent, "right", 700, MONO);
+    noGlow();
+  } else {
+    const { tag, name } = presetParts();
+    let x = DISP.x + 16;
+    if (tag) {
+      ctx.font = "700 11px " + FONT;
+      const tw = ctx.measureText(tag).width + tag.length * 1.5 + 16;
+      ctx.strokeStyle = tag === "RANDOM" || tag === "EDITED" ? COL.violet : COL.accentLo; ctx.lineWidth = 1;
+      rrect(x + 0.5, DISP.y + 17.5, tw, 20, 4); ctx.stroke();
+      text(tag, x + tw / 2 + 0.5, DISP.y + 32, 11, tag === "RANDOM" || tag === "EDITED" ? COL.violet : COL.accent, "center", 700, FONT, 1.5);
+      x += tw + 14;
+    }
+    glow(rgba(COL.accent, 0.55), 10);
+    text(name.toUpperCase(), x, DISP.y + 36, 22, COL.ink, "left", 700, MONO, 1);
+    noGlow();
+    if (presetNames.length && !/^Rand |^Edited$/.test(presetName))
+      text(String(presetPos + 1).padStart(3, "0") + " / " + presetNames.length, DISP.x + DISP.w - 14, DISP.y + 33, 11, COL.faint, "right", 700, MONO);
+  }
+  // scanlines over the display
+  ctx.fillStyle = "rgba(0,0,0,.22)";
+  for (let y = DISP.y + 2; y < DISP.y + DISP.h - 2; y += 3) ctx.fillRect(DISP.x + 2, y, DISP.w - 4, 1);
+  key(PREV, "◀", pressedBox === PREV); key(NEXT, "▶", pressedBox === NEXT); key(LIST, "PRESETS ▾", pressedBox === LIST);
+}
+
+// ---- the Random strip
+function drawRandom() {
+  const x0 = M, y0 = RND_Y, w = W - 2 * M;
+  ctx.fillStyle = COL.sect; rrect(x0, y0, w, RND_H, 8); ctx.fill();
+  ctx.strokeStyle = COL.sectEdge; ctx.lineWidth = 1; rrect(x0 + 0.5, y0 + 0.5, w - 1, RND_H - 1, 8); ctx.stroke();
+  text("RANDOM", x0 + 16, y0 + 28, 14, COL.ink, "left", 800, FONT, 3);
+  ctx.fillStyle = COL.violet; ctx.fillRect(x0 + 16, y0 + 36, 92, 2);
+  text("ROLL A NEW", x0 + 16, y0 + 68, 10, COL.dim, "left", 700, FONT, 1);
+  text("SOUND, OR VARY", x0 + 16, y0 + 81, 10, COL.dim, "left", 700, FONT, 1);
+  text("THE ONE YOU HAVE", x0 + 16, y0 + 94, 10, COL.dim, "left", 700, FONT, 1);
+  for (const b of RB) {
+    const off = (b.t === "keep" || b.t === "revert") && !rnd.pending;
+    const cur = b.t === "roll" && rnd.pending && rnd.cat === b.cat;
+    ctx.globalAlpha = off ? 0.35 : 1;
+    ctx.fillStyle = b === pressedBox ? "#120f17" : cur ? "#2a1640" : grad(b.y, b.y + b.h, "#2a2431", "#19151f");
+    rrect(b.x, b.y, b.w, b.h, 5); ctx.fill();
+    ctx.strokeStyle = cur ? COL.violet : b === hoverBox && !off ? COL.violetLo : COL.sectEdge; ctx.lineWidth = 1;
+    rrect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1, 5); ctx.stroke();
+    text(b.label, b.x + b.w / 2, b.y + b.h / 2 + 4.5, 11.5, cur ? COL.violet : b.t === "revert" ? COL.accent : COL.ink, "center", 700, FONT, 1);
+    ctx.globalAlpha = 1;
+  }
+  // what is on now, and the way back
+  const sx = M + 132 + 236, sy = RND_Y + 46 + 52;
+  if (rnd.pending) {
+    text(rnd.busy ? "MEASURING…" : "TRYING  " + presetName.toUpperCase(), sx + 4, sy + 15, 12, COL.violet, "left", 700, MONO, 0.5);
+    text("KEEP IT, OR REVERT TO  " + (rnd.anchor || "").toUpperCase(), sx + 4, sy + 31, 10.5, COL.dim, "left", 700, MONO, 0.5);
+  } else {
+    text("A ROLL STAYS ON TRIAL UNTIL YOU KEEP OR REVERT IT", sx + 4, sy + 22, 10.5, COL.faint, "left", 700, MONO, 0.5);
+  }
+  // range faders
+  const fx = FAD[0].x0 - 50;
+  ctx.strokeStyle = COL.sectEdge; ctx.beginPath(); ctx.moveTo(fx - 14.5, y0 + 14); ctx.lineTo(fx - 14.5, y0 + RND_H - 14); ctx.stroke();
+  text("HOW FAR EACH PART MAY STRAY", fx, y0 + 18, 9.5, COL.dim, "left", 700, FONT, 1.2);
+  for (const f of FAD) drawFader(f);
+}
+
+// ---- the whole panel
+let scale = 1;
+function draw() {
+  const r = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = r.width || W;
+  scale = cssW / W;
+  const pw = Math.round(cssW * dpr), ph = Math.round(cssW * H / W * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+  ctx.setTransform(pw / W, 0, 0, ph / H, 0, 0);
+  ctx.fillStyle = grad(0, H, COL.panel, COL.panelLo); ctx.fillRect(0, 0, W, H);
+  // a red haze behind the logo
+  const hz = ctx.createRadialGradient(150, 30, 10, 150, 30, 420);
+  hz.addColorStop(0, "rgba(255,51,85,.10)"); hz.addColorStop(1, "rgba(255,51,85,0)");
+  ctx.fillStyle = hz; ctx.fillRect(0, 0, W, H);
+  drawHeader();
+  for (const s of SECT) {
+    ctx.fillStyle = COL.sect; rrect(s.x0, s.y0, SW, SH, 8); ctx.fill();
+    ctx.strokeStyle = COL.sectEdge; ctx.lineWidth = 1; rrect(s.x0 + 0.5, s.y0 + 0.5, SW - 1, SH - 1, 8); ctx.stroke();
+    text(s.title, s.x0 + 16, s.y0 + 26, 14, COL.ink, "left", 800, FONT, 3);
+    ctx.fillStyle = COL.accent; ctx.fillRect(s.x0 + 16, s.y0 + 32, 26, 2);
+    gframe(s.gbox); GRAPHICS[s.g](s.gbox); gdone(s.gbox);
+    ctx.strokeStyle = "rgba(255,255,255,.04)"; ctx.beginPath(); ctx.moveTo(s.x0 + 14, s.y0 + 251.5); ctx.lineTo(s.x0 + SW - 14, s.y0 + 251.5); ctx.stroke();
+  }
+  for (const c of C) {
+    if (c.t === "knob") drawKnob(c);
+    else if (c.t === "sel") drawSel(c);
+  }
+  drawRandom();
+}
+let drawQueued = false;
+function redraw() { if (!drawQueued) { drawQueued = true; requestAnimationFrame(() => { drawQueued = false; draw(); }); } }
+new ResizeObserver(redraw).observe(canvas);
+
+// ---- writing
+const outbox = {};
+let flushQueued = false;
+function send(k, v) {
+  values[k] = v;
+  outbox[k] = v;
+  if (!flushQueued) {
+    flushQueued = true;
+    requestAnimationFrame(() => {
+      flushQueued = false;
+      for (const [kk, x] of Object.entries(outbox)) R.setParam(P + kk, SPEC[kk].t === E ? String(x) : x.toFixed(4));
+      for (const kk of Object.keys(outbox)) delete outbox[kk];
+    });
+  }
+  redraw();
+}
+let readout = { name: "", value: "" }, readoutUntil = 0, readoutTimer = 0;
+function show(k) {
+  readout = { name: SPEC[k].name, value: valueText(k) };
+  readoutUntil = performance.now() + 1400;
+  clearTimeout(readoutTimer); readoutTimer = setTimeout(redraw, 1450);
+  redraw();
+}
+function setValue(k, v) {
+  const s = SPEC[k];
+  v = s.t === E ? clamp(Math.round(v), 0, s.opts.length - 1) : clamp(Math.round(v * 1000) / 1000, lo(k), hi(k));
+  if (v !== values[k]) send(k, v);
+  show(k);
+}
+
+// ---- the Random page's protocol: one command key, rnd_cmd = nonce * 100 + op (0 Keep, 1 Revert, 2 Vary,
+// 10 + category Roll). An equal value is ignored by the plugin, so every command takes a fresh nonce.
+const rnd = { pending: false, busy: false, cat: -1, anchor: "", nonce: 1 + Math.floor(Math.random() * 100000) };
+let lastCmd = null;
+function rndCmd(op) {
+  rnd.nonce = (rnd.nonce + 1) % 20000000;
+  lastCmd = String(rnd.nonce * 100 + op);
+  R.setParam(P + "rnd_cmd", lastCmd);
+}
+// A roll changes every parameter inside the plugin and the host hears of none of it. Both hosts re-read the
+// whole sound after a write to any key ending in "_index"; the plugin ignores this one. A roll is measured on
+// a worker before it settles (a few hundred ms), so it is read several times.
+let syncN = 0, syncTimers = [];
+function syncSoon(delays = [80, 300, 650, 1100, 1800]) {
+  syncTimers.forEach(clearTimeout);
+  syncTimers = delays.map((d, i) => setTimeout(() => {
+    R.setParam(P + "rnd_sync_index", String(++syncN));
+    if (i === delays.length - 1) { rnd.busy = false; redraw(); }
+  }, d));
+}
+function roll(op, cat) {
+  if (!rnd.pending) { rnd.anchor = presetName; }
+  rnd.pending = true; rnd.busy = true; rnd.cat = cat;
+  rndCmd(op);
+  syncSoon();
+  redraw();
+}
+function endRun(op) {
+  if (!rnd.pending) return;
+  rndCmd(op);
+  rnd.pending = false; rnd.busy = false; rnd.cat = -1;
+  if (op === 1) { presetName = rnd.anchor; syncSoon([80, 300]); }
+  redraw();
+}
+
+// ---- input
+let hover = null, hoverBox = null, pressedBox = null, drag = null;
+function at(ev) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (ev.clientX - r.left) / r.width * W, y: (ev.clientY - r.top) / r.height * H };
+}
+const hit = (p) => C.find((c) => inside(p, c.hit)) || null;
+const hitBox = (p) => [PREV, NEXT, LIST, DISP].find((b) => inside(p, b)) || RB.find((b) => inside(p, b)) || null;
+canvas.addEventListener("pointerdown", (ev) => {
+  const p = at(ev);
+  hideMenu();
+  const b = hitBox(p);
+  if (b) {
+    if ((b.t === "keep" || b.t === "revert") && !rnd.pending) return;
+    pressedBox = b; redraw();
+    if (b === PREV || b === NEXT) stepPreset(b === PREV ? -1 : 1);
+    else if (b === LIST || b === DISP) presetMenu(ev);
+    else if (b.t === "roll") roll(10 + b.cat, b.cat);
+    else if (b.t === "vary") roll(2, rnd.cat);
+    else if (b.t === "keep") endRun(0);
+    else if (b.t === "revert") endRun(1);
+    return;
+  }
+  const c = hit(p);
+  if (!c) return;
+  ev.preventDefault();
+  canvas.setPointerCapture(ev.pointerId);
+  if (c.t === "sel") {
+    const bx = c.box;
+    if (p.x < bx.x + 22) setValue(c.key, values[c.key] - 1);
+    else if (p.x > bx.x + bx.w - 22) setValue(c.key, values[c.key] + 1);
+    else drag = { c, y: p.y, start: values[c.key], moved: false, ev };
+    return;
+  }
+  drag = c.t === "fader"
+    ? { c, x: p.x, start: values[c.key], span: hi(c.key) - lo(c.key), travel: c.x1 - c.x0 }
+    : { c, y: p.y, start: values[c.key], span: hi(c.key) - lo(c.key), travel: 180 };
+  show(c.key);
+  redraw();
+});
+canvas.addEventListener("pointermove", (ev) => {
+  const p = at(ev);
+  if (drag) {
+    const c = drag.c, fine = ev.shiftKey ? 0.15 : 1;
+    if (c.t === "sel") {
+      const steps = Math.trunc((drag.y - p.y) / 14);
+      if (steps) drag.moved = true;
+      if (drag.moved) setValue(c.key, drag.start + steps);
+    } else if (c.t === "fader") setValue(c.key, drag.start + (p.x - drag.x) / drag.travel * drag.span * fine);
+    else setValue(c.key, drag.start + (drag.y - p.y) / drag.travel * drag.span * fine);
+    return;
+  }
+  const c = hit(p), b = hitBox(p);
+  canvas.style.cursor = c ? (c.t === "knob" ? "ns-resize" : c.t === "fader" ? "ew-resize" : "pointer") : b ? "pointer" : "default";
+  if (c !== hover || b !== hoverBox) { hover = c; hoverBox = b; if (c) show(c.key); else redraw(); }
+});
+const end = (ev) => {
+  if (drag && drag.c.t === "sel" && !drag.moved && ev && ev.type === "pointerup") optionMenu(drag.c, ev);
+  drag = null; pressedBox = null; redraw();
+};
+canvas.addEventListener("pointerup", end);
+canvas.addEventListener("pointercancel", end);
+canvas.addEventListener("pointerleave", () => { if (!drag) { hover = null; hoverBox = null; redraw(); } });
+canvas.addEventListener("dblclick", (ev) => {
+  const c = hit(at(ev));
+  if (c && c.t !== "sel") setValue(c.key, SPEC[c.key].def);
+});
+canvas.addEventListener("wheel", (ev) => {
+  const c = hit(at(ev));
+  if (!c) return;
+  ev.preventDefault();
+  const d = ev.deltaY < 0 ? 1 : -1;
+  setValue(c.key, values[c.key] + (c.t === "sel" ? d : d * (ev.shiftKey ? 0.002 : 0.01) * (hi(c.key) - lo(c.key))));
+}, { passive: false });
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") hideMenu();
+  if (menu.style.display === "block") return;
+  if (ev.key === "ArrowLeft") stepPreset(-1);
+  else if (ev.key === "ArrowRight") stepPreset(1);
+});
+
+// ---- menus (presets, and an enum's options)
+const menu = document.getElementById("menu");
+function hideMenu() { menu.style.display = "none"; }
+function openMenu(ev, rows) {
+  menu.innerHTML = "";
+  for (const r of rows) {
+    const d = document.createElement("div");
+    d.textContent = r.text;
+    if (r.head) d.className = "head";
+    else { if (r.cur) d.className = "cur"; d.onclick = () => { hideMenu(); r.pick(); }; }
+    menu.appendChild(d);
+  }
+  menu.style.display = "block";
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  menu.style.left = clamp(ev.clientX - mw / 2, 8, window.innerWidth - mw - 8) + "px";
+  menu.style.top = clamp(ev.clientY + 12, 8, Math.max(8, window.innerHeight - mh - 8)) + "px";
+  const cur = menu.querySelector(".cur");
+  if (cur) cur.scrollIntoView({ block: "center" });
+}
+document.addEventListener("pointerdown", (ev) => { if (!menu.contains(ev.target) && ev.target !== canvas) hideMenu(); });
+function optionMenu(c, ev) {
+  openMenu(ev, SPEC[c.key].opts.map((o, i) => ({ text: o, cur: i === Math.round(values[c.key]), pick: () => setValue(c.key, i) })));
+}
+function presetMenu(ev) {
+  if (!presetNames.length) return;
+  const rows = [];
+  let cat = null;
+  presetNames.forEach((name, i) => {
+    const m = /^([A-Z]{2}) /.exec(name), c = m && CATS.find((x) => x[0] === m[1]);
+    const head = c ? c[1] : "";
+    if (head !== cat) { cat = head; if (head) rows.push({ head: true, text: head }); }
+    rows.push({ text: String(i + 1).padStart(3, "0") + "  " + name, cur: name === presetName, pick: () => pickPreset(i) });
+  });
+  openMenu(ev, rows);
+}
+
+// ---- presets: positions in the browser. The list ships beside the page (generated from the plugin).
+let presetNames = [];
+fetch("presets.json").then((r) => r.json()).then((a) => { presetNames = a; locatePreset(); redraw(); }).catch(() => {});
+function locatePreset() { const i = presetNames.indexOf(presetName); if (i >= 0) presetPos = i; }
+function stepPreset(d) {
+  const n = presetNames.length || 164;
+  pickPreset(((presetPos || 0) + d + n) % n);
+}
+function pickPreset(i) {
+  presetPos = i;
+  if (presetNames[i]) presetName = presetNames[i];
+  rnd.pending = false; rnd.busy = false; rnd.cat = -1;   // choosing a preset ends a run of rolls
+  R.setParam(P + "preset", String(i));
+  redraw();
+}
+
+// ---- reading
+R.onParamChange((params) => {
+  let any = false;
+  for (const [full, raw] of Object.entries(params)) {
+    if (!full.startsWith(P)) continue;
+    const k = full.slice(P.length);
+    // "preset" means the browser position from one read and the preset's uid in the state blob, so the
+    // position is found from the name instead
+    if (k === "preset_name") { presetName = String(raw); locatePreset(); any = true; continue; }
+    if (k === "rnd_cmd") {
+      // a command from the Move's own Random page (ours are echoed back with the value we sent)
+      if (String(raw) !== lastCmd && raw !== undefined && raw !== "" && raw !== "0") {
+        lastCmd = String(raw);
+        const op = Number(raw) % 100;
+        if (op === 0 || op === 1) { rnd.pending = false; rnd.cat = -1; }
+        else { if (!rnd.pending) rnd.anchor = presetName; rnd.pending = true; rnd.cat = op >= 10 ? op - 10 : rnd.cat; }
+        syncSoon(); any = true;
+      }
+      continue;
+    }
+    if (!(k in SPEC)) continue;
+    if (drag && drag.c.key === k) continue;   // the hand on the control wins over a late echo
+    const v = Number(raw);
+    if (Number.isFinite(v)) { values[k] = v; any = true; }
+  }
+  if (any) redraw();
+});
+// a device-side change the host does not report (a roll made on the Move) is picked up on return to the page
+document.addEventListener("visibilitychange", () => { if (!document.hidden) syncSoon([50]); });
+draw();
+</script>
+</body>
+</html>
